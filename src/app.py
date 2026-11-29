@@ -3,7 +3,7 @@ NatWest FinPulse — Dynamic Exposure Monitor
 ============================================
 Run:  streamlit run src/app.py
 """
-import os, warnings
+import html, os, warnings
 import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
@@ -11,14 +11,17 @@ import streamlit as st
 from dotenv import load_dotenv
 
 warnings.filterwarnings("ignore")
-load_dotenv()
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+load_dotenv(os.path.join(ROOT, ".env"))
 
 try:
     import google.generativeai as genai
     _key = os.getenv("GEMINI_API_KEY","")
     if _key:
         genai.configure(api_key=_key)
-        _MODEL = genai.GenerativeModel("gemini-1.5-flash")
+        # gemini-1.5-flash has been retired; the model can be overridden from .env
+        _MODEL = genai.GenerativeModel(os.getenv("GEMINI_MODEL", "gemini-2.5-flash"))
         GEMINI = True
     else:
         GEMINI = False
@@ -58,13 +61,24 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-DATA = "data"
+DATA = os.path.join(ROOT, "data")
+FILES = ["population.csv","population_meta.csv","segment_summary.csv","forecasts.csv",
+         "segment_forecasts.csv","anomalies.csv","forecast_meta.csv"]
 
-# REMOVED CACHE DECORATOR: This forces the app to read fresh data, fixing the empty table bug
-def load():
-    def r(f,**kw):
-        p=os.path.join(DATA,f)
-        return pd.read_csv(p,**kw) if os.path.exists(p) else pd.DataFrame()
+def _read(f,**kw):
+    p=os.path.join(DATA,f)
+    if not os.path.exists(p): return pd.DataFrame()
+    df=pd.read_csv(p,**kw)
+    # Scaffold files written by the generator only have headers; parse_dates
+    # leaves an empty "date" column as object dtype, so coerce it explicitly.
+    if "date" in df.columns: df["date"]=pd.to_datetime(df["date"])
+    return df
+
+# Cached, but keyed on each file's modification time so a fresh run of the
+# generator or forecaster is picked up without restarting Streamlit.
+@st.cache_data(show_spinner="Loading FinPulse data...")
+def _load(_mtimes):
+    r=_read
     return (r("population.csv",parse_dates=["date"]),
             r("population_meta.csv"),
             r("segment_summary.csv",parse_dates=["date"]),
@@ -73,7 +87,13 @@ def load():
             r("anomalies.csv",parse_dates=["date"]),
             r("forecast_meta.csv"))
 
+def load():
+    mtimes=tuple(os.path.getmtime(os.path.join(DATA,f)) if os.path.exists(os.path.join(DATA,f)) else 0
+                 for f in FILES)
+    return _load(mtimes)
+
 pop,meta,seg_hist,fore,seg_fore,anoms,fmeta = load()
+HIST_DAYS = max(int(pop["date"].nunique()),1) if not pop.empty else 365
 
 SEGMENTS=["stable_salaried","stretched_salaried","gig_worker","freelancer",
           "young_professional","near_retiree","sme_seasonal","sme_distressed"]
@@ -108,7 +128,7 @@ def pill(band):
 def gemini_call(prompt,fallback):
     if not GEMINI: return fallback
     try: return _MODEL.generate_content(prompt).text.strip()
-    except: return fallback
+    except Exception: return fallback
 
 def seg_ai(seg,pct_r,mfhs,od,stress,n):
     return f"""You are a senior NatWest risk analyst. Write exactly 2 sentences for the Head of Retail Risk.
@@ -128,11 +148,12 @@ Sentence 1: what their money situation looks like.
 Sentence 2: one practical action this week."""
 
 # ── CHART: HEATMAP ──────────────────────────────────────────────────────────
-def chart_heatmap(sf, segs):
+def chart_heatmap(sf, segs, max_week=None):
     if sf.empty: return go.Figure()
     df = sf[sf.segment.isin(segs)].copy()
     val_col = "liquidity_exposure_pct" if "liquidity_exposure_pct" in df.columns else "pct_fhs_danger"
     df["week"] = df["forecast_week"].astype(int)
+    if max_week: df = df[df["week"] <= max_week]
     wk = df.groupby(["segment","week"]).agg(danger=(val_col,"mean"),fhs=("median_fhs","mean")).reset_index()
     weeks = sorted(wk["week"].unique())
     sl = [s for s in SEGMENTS[::-1] if s in segs]
@@ -317,11 +338,12 @@ with st.sidebar:
         st.markdown("**Filters**")
         seg_filter=st.multiselect("Segments",options=SEGMENTS,default=SEGMENTS,
                                    format_func=lambda s:SEG_LABEL.get(s,s))
-        st.slider("Forecast weeks",1,6,4)
+        n_weeks=int(seg_fore["forecast_week"].max()) if not seg_fore.empty else 5
+        heat_weeks=st.slider("Forecast weeks",1,max(n_weeks,2),min(4,n_weeks))
     else:
         seg_choice=st.selectbox("Segment",SEGMENTS,format_func=lambda s:SEG_LABEL.get(s,s))
         cids=meta[meta.segment==seg_choice]["customer_id"].tolist() if not meta.empty else []
-        cid_choice=st.selectbox("Customer ID",cids)
+        cid_choice=st.selectbox("Customer ID",cids) if cids else None
         st.divider()
         st.markdown("**Scenario — liquidity stress test**")
         scenario=st.number_input("Immediate spend (£)",min_value=0,max_value=20000,value=0,step=100)
@@ -338,7 +360,7 @@ with st.sidebar:
 if "Population" in view:
     st.markdown("## Dynamic Exposure Monitor")
     st.caption("30-day liquidity risk forecast · 80% risk tolerance threshold · "
-               "Prophet time-series + market volatility baseline comparison")
+               "Trend-based time-series forecast + 7-day naive baseline comparison")
 
     if not fmeta.empty:
         at_risk=int((fmeta["overdraft_days"]>0).sum())
@@ -359,17 +381,17 @@ if "Population" in view:
 
     col_heat,col_ews=st.columns([1.5,1],gap="large")
     with col_heat:
-        st.markdown('<p class="sec-head">Segment liquidity exposure heatmap — 6-week forecast</p>',unsafe_allow_html=True)
+        st.markdown(f'<p class="sec-head">Segment liquidity exposure heatmap — {heat_weeks}-week forecast</p>',unsafe_allow_html=True)
         st.caption("Cell = % of customers breaching risk tolerance threshold that week.")
         sf_filt=seg_fore[seg_fore.segment.isin(seg_filter)] if seg_filter else seg_fore
-        st.plotly_chart(chart_heatmap(sf_filt,seg_filter or SEGMENTS),use_container_width=True)
+        st.plotly_chart(chart_heatmap(sf_filt,seg_filter or SEGMENTS,heat_weeks),width="stretch")
 
     with col_ews:
         st.markdown('<p class="sec-head">Early Warning Signal (EWS) console — Priority 1</p>',unsafe_allow_html=True)
         st.caption("CRITICAL = balance breached risk tolerance threshold. Immediate action required.")
         ews_df=build_ews_console(anoms,seg_filter or SEGMENTS)
         if not ews_df.empty:
-            st.dataframe(ews_df,hide_index=True,use_container_width=True,height=245)
+            st.dataframe(ews_df,hide_index=True,width="stretch",height=245)
         else:
             st.info("No CRITICAL EWS signals in current segment filter.")
         st.markdown('<p class="sec-head" style="margin-top:10px">Revenue opportunity signals</p>',unsafe_allow_html=True)
@@ -377,9 +399,9 @@ if "Population" in view:
         for s in (seg_filter or SEGMENTS):
             sm=meta[meta.segment==s]
             if sm.empty: continue
-            gp=round((sm["green_days"]/366*100).mean(),0) if "green_days" in sm.columns else 0
+            gp=round((sm["green_days"]/HIST_DAYS*100).mean(),0) if "green_days" in sm.columns else 0
             opp_rows.append({"Segment":SEG_LABEL.get(s,s),"Green %":f"{gp:.0f}%","Opportunity":SEG_OPP.get(s,"")})
-        st.dataframe(pd.DataFrame(opp_rows),hide_index=True,use_container_width=True,height=150)
+        st.dataframe(pd.DataFrame(opp_rows),hide_index=True,width="stretch",height=150)
 
     st.divider()
     st.markdown("#### Segment liquidity risk deep-dive")
@@ -387,7 +409,7 @@ if "Population" in view:
                           format_func=lambda s:SEG_LABEL.get(s,s),key="deep")
     col_ch,col_st=st.columns([1.6,1],gap="large")
     with col_ch:
-        st.plotly_chart(chart_seg(seg_sel,seg_fore,seg_hist),use_container_width=True)
+        st.plotly_chart(chart_seg(seg_sel,seg_fore,seg_hist),width="stretch")
         st.caption("Solid = historical · Dashed = liquidity risk forecast · "
                    "Dotted = market volatility baseline · Red long-dash = 10% stress scenario · "
                    "Band = risk tolerance threshold")
@@ -408,7 +430,7 @@ if "Population" in view:
                 if abs(div)>50:
                     st.markdown(f"""<div class="ews-high">
                       <div class="ews-label ews-high-label">Market divergence signal</div>
-                      <div class="ews-text">Prophet diverges from market baseline by
+                      <div class="ews-text">Forecast diverges from the naive baseline by
                       £{abs(div):,.0f} — possible structural shift (interest rate
                       impact or regional economic stress).</div></div>""",unsafe_allow_html=True)
         st.markdown('<p class="sec-head" style="margin-top:10px">AI intervention recommendation</p>',unsafe_allow_html=True)
@@ -425,30 +447,33 @@ if "Population" in view:
             st.session_state[f"sai_{seg_sel}"]=gemini_call(seg_ai(seg_sel,pct_r,mfhs,od,stress,nc),fb)
         if st.session_state.get(f"sai_{seg_sel}"):
             st.markdown(f"""<div class="ai-box"><div class="ai-label">Gemini · risk intervention</div>
-              <div class="ai-text">{st.session_state[f"sai_{seg_sel}"]}</div></div>""",unsafe_allow_html=True)
+              <div class="ai-text">{html.escape(st.session_state[f"sai_{seg_sel}"])}</div></div>""",unsafe_allow_html=True)
 
     st.divider()
     st.markdown("#### Early Warning Signal flags — population view")
-    st.caption("Active OVERDRAFT RISK and SEASONAL SPIKE flags from the Prophet forecast engine.")
+    st.caption("Active OVERDRAFT RISK and SEASONAL SPIKE flags from the forecast engine.")
     col_od,col_sp=st.columns(2,gap="large")
     with col_od:
         st.markdown('<p class="sec-head">Overdraft risk flags</p>',unsafe_allow_html=True)
         if not fore.empty and "ews_overdraft_flag" in fore.columns:
-            od_flags=(fore[fore["ews_overdraft_flag"]=="🚨 CRITICAL"]
+            f_od = fore[fore.segment.isin(seg_filter)] if seg_filter else fore
+            od_flags=(f_od[f_od["ews_overdraft_flag"]=="🚨 CRITICAL"]
                         .groupby(["customer_id","segment"]).size()
                         .reset_index(name="critical_days")
                         .sort_values("critical_days",ascending=False).head(8))
-            od_flags["Segment"]=od_flags["segment"].map(SEG_LABEL)
-            od_flags["Action"]=od_flags["segment"].map(EWS_ACTIONS)
-            st.dataframe(od_flags[["customer_id","Segment","critical_days","Action"]]
-                         .rename(columns={"customer_id":"Customer","critical_days":"Critical days"}),
-                         hide_index=True,use_container_width=True,height=230)
+            if not od_flags.empty:
+                od_flags["Segment"]=od_flags["segment"].map(SEG_LABEL)
+                od_flags["Action"]=od_flags["segment"].map(EWS_ACTIONS)
+                st.dataframe(od_flags[["customer_id","Segment","critical_days","Action"]]
+                             .rename(columns={"customer_id":"Customer","critical_days":"Critical days"}),
+                             hide_index=True,width="stretch",height=230)
+            else:
+                st.info("No overdraft risk flags in current segment filter.")
         else:
-            st.info("Run forecast_model.py to populate EWS flags.")
+            st.info("Run python src/forecaster.py to populate EWS flags.")
     with col_sp:
         st.markdown('<p class="sec-head">Seasonal spike detected</p>',unsafe_allow_html=True)
         if not fore.empty and "ews_seasonal_spike" in fore.columns:
-            # FIXED: Removed seg_filter so it correctly displays all population spikes
             f_filtered = fore[fore.segment.isin(seg_filter)] if seg_filter else fore
             sp_flags=(f_filtered[f_filtered["ews_seasonal_spike"]=="⚠️ SPIKE DETECTED"]
                         .groupby(["customer_id","segment"]).size()
@@ -460,17 +485,21 @@ if "Population" in view:
                 sp_flags["Note"]="Balance >120% of historical median"
                 st.dataframe(sp_flags[["customer_id","Segment","spike_days","Note"]]
                              .rename(columns={"customer_id":"Customer","spike_days":"Spike days"}),
-                             hide_index=True,use_container_width=True,height=230)
+                             hide_index=True,width="stretch",height=230)
             else:
                 st.info("No spikes detected in current segment filter.")
         else:
-            st.info("Run forecast_model.py to populate seasonal spike flags.")
+            st.info("Run python src/forecaster.py to populate seasonal spike flags.")
 
 # ══════════════════════════════════════════════════════════════════════════════
 # VIEW 2 — CUSTOMER EXPOSURE DETAIL
 # ══════════════════════════════════════════════════════════════════════════════
 else:
     cid=cid_choice
+    if cid is None:
+        st.info("No customers found for this segment. Run python src/customer_generator.py "
+                "and python src/forecaster.py to build the dataset.")
+        st.stop()
     cmeta=meta[meta.customer_id==cid].iloc[0] if not meta.empty and cid in meta.customer_id.values else {}
     cfm=fmeta[fmeta.customer_id==cid].iloc[0] if not fmeta.empty and cid in fmeta.customer_id.values else {}
     st.markdown(f"## Customer exposure detail — {cid}")
@@ -535,13 +564,13 @@ else:
         st.markdown("#### 30-day liquidity risk forecast")
         if scenario>0:
             st.info(f"Stress scenario active: forecast shifted -£{scenario:,} (immediate capital outflow)")
-        st.plotly_chart(chart_customer(cid,scenario),use_container_width=True)
+        st.plotly_chart(chart_customer(cid,scenario),width="stretch")
         st.caption("Solid = actual balance · Dashed = liquidity risk forecast · "
                    "Dotted = market volatility baseline · Red long-dash = 10% stress scenario · "
                    "Red filled dots = CRITICAL EWS · Amber open circles = HIGH VARIANCE EWS · "
                    "Red shaded zone = predicted capital adequacy breach")
         st.markdown("#### Dynamic Exposure Score (DES) history")
-        st.plotly_chart(chart_des(cid),use_container_width=True)
+        st.plotly_chart(chart_des(cid),width="stretch")
         st.caption("DES = 40% balance buffer + 25% liquidity runway + "
                    "20% spend velocity + 15% income gap · Green ≥60 · Amber 35–60 · Red <35")
 
@@ -573,7 +602,7 @@ else:
                 disp=["Date","Actual £","Exp £"]
                 if "anomaly_severity" in ca2.columns:
                     ca2["Severity"]=ca2["anomaly_severity"]; disp.append("Severity")
-                st.dataframe(ca2[disp],hide_index=True,use_container_width=True,height=170)
+                st.dataframe(ca2[disp],hide_index=True,width="stretch",height=170)
         st.divider()
         st.markdown('<p class="sec-head">AI personal insight</p>',unsafe_allow_html=True)
         if st.button("Generate ↗",key="cust_ai"):
@@ -584,4 +613,4 @@ else:
                 cust_ai(seg_choice,last_fhs,last_run,last_vel,od_days,bal14),fb)
         if st.session_state.get(f"cai_{cid}"):
             st.markdown(f"""<div class="ai-box"><div class="ai-label">Gemini · personal insight</div>
-              <div class="ai-text">{st.session_state[f"cai_{cid}"]}</div></div>""",unsafe_allow_html=True)
+              <div class="ai-text">{html.escape(st.session_state[f"cai_{cid}"])}</div></div>""",unsafe_allow_html=True)
