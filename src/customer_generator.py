@@ -3,8 +3,7 @@ import numpy as np
 import os
 from datetime import datetime, timedelta
 
-# Ensure data directory exists
-os.makedirs('data', exist_ok=True)
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data")
 
 # These MUST match the SEGMENTS array in app.py
 SEGMENTS = [
@@ -14,6 +13,8 @@ SEGMENTS = [
 
 def generate_synthetic_data(n_customers=1000, days=365):
     print("Generating bank-grade synthetic data for FinPulse...")
+    os.makedirs(DATA_DIR, exist_ok=True)
+    out = lambda name: os.path.join(DATA_DIR, name)
     np.random.seed(42)  # Lock for reproducibility
     
     end_date = datetime.now().date()
@@ -78,7 +79,7 @@ def generate_synthetic_data(n_customers=1000, days=365):
         })
         pop_records.append(df_cust)
         
-    print("Concatenating 365,000 daily records...")
+    print(f"Concatenating {n_customers * days:,} daily records...")
     df_pop = pd.concat(pop_records, ignore_index=True)
     df_meta = pd.DataFrame(meta_records)
     
@@ -88,17 +89,19 @@ def generate_synthetic_data(n_customers=1000, days=365):
     df_seg.rename(columns={"balance": "median_balance"}, inplace=True)
     
     # --- 1. Save Core Historical Data ---
-    df_pop.drop(columns=["segment"]).to_csv("data/population.csv", index=False)
-    df_meta.to_csv("data/population_meta.csv", index=False)
-    df_seg.to_csv("data/segment_summary.csv", index=False)
+    df_pop.drop(columns=["segment"]).to_csv(out("population.csv"), index=False)
+    df_meta.to_csv(out("population_meta.csv"), index=False)
+    df_seg.to_csv(out("segment_summary.csv"), index=False)
     
     # --- 2. Scaffold Empty Forecast Files (Prevents app.py crash before Phase 3) ---
-    pd.DataFrame(columns=["date", "customer_id", "segment", "balance_pred", "balance_lower", "balance_upper", "naive_balance", "balance_stressed", "ews_overdraft_flag", "ews_seasonal_spike"]).to_csv("data/forecasts.csv", index=False)
-    pd.DataFrame(columns=["date", "segment", "forecast_week", "liquidity_exposure_pct", "stress_exposure_pct", "median_fhs", "p25_balance", "p75_balance", "median_balance", "median_naive", "market_divergence"]).to_csv("data/segment_forecasts.csv", index=False)
-    pd.DataFrame(columns=["date", "customer_id", "segment", "anomaly_severity", "actual_balance", "yhat", "yhat_lower"]).to_csv("data/anomalies.csv", index=False)
-    pd.DataFrame(columns=["customer_id", "segment", "overdraft_days", "forecast_fhs_day14", "forecast_fhs_day30", "fhs_trend", "min_forecast_balance", "n_anomalies"]).to_csv("data/forecast_meta.csv", index=False)
+    pd.DataFrame(columns=["date", "customer_id", "segment", "balance_pred", "balance_lower", "balance_upper", "naive_balance", "balance_stressed", "ews_overdraft_flag", "ews_seasonal_spike"]).to_csv(out("forecasts.csv"), index=False)
+    pd.DataFrame(columns=["date", "segment", "forecast_week", "liquidity_exposure_pct", "stress_exposure_pct", "median_fhs", "p25_balance", "p75_balance", "median_balance", "median_naive", "market_divergence"]).to_csv(out("segment_forecasts.csv"), index=False)
+    pd.DataFrame(columns=["date", "customer_id", "segment", "anomaly_severity", "actual_balance", "yhat", "yhat_lower"]).to_csv(out("anomalies.csv"), index=False)
+    pd.DataFrame(columns=["customer_id", "segment", "overdraft_days", "forecast_fhs_day14", "forecast_fhs_day30", "fhs_trend", "min_forecast_balance", "n_anomalies"]).to_csv(out("forecast_meta.csv"), index=False)
     
     print("Success! Data engine populated the 'data/' directory with all 7 required files.")
+    print("Next step: python src/forecaster.py")
+
 
 if __name__ == "__main__":
     generate_synthetic_data()
